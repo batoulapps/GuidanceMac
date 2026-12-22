@@ -82,7 +82,7 @@ struct Preferences {
             ]
             
             for (method, countries) in defaultMethods {
-                if countries.contains(AppDefaults.country) {
+                if countries.contains(country) {
                     return method
                 }
             }
