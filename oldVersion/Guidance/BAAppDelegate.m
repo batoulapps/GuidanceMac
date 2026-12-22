@@ -90,6 +90,10 @@
 
 @property (strong, nonatomic) NSDateComponents *currentDay;
 
+// Incremented on every show/hide so a delayed orderOut from an earlier hide
+// can never close a panel that has since been reopened.
+@property (assign, nonatomic) NSUInteger panelVisibilityGeneration;
+
 - (IBAction)showSettingsMenu:(id)sender;
 - (IBAction)openPrefs:(id)sender;
 - (IBAction)openHelp:(id)sender;
@@ -142,7 +146,11 @@ static CGFloat const kBAPanelCloseDuration = 0.10;
 	[self.window setLevel:NSModalPanelWindowLevel];
 	[self.window setDelegate:self];
 	[self.window setOpaque:NO];
-	[self.window setCollectionBehavior: NSWindowCollectionBehaviorCanJoinAllSpaces];
+	// FullScreenAuxiliary lets the panel appear on top of full-screen app Spaces;
+	// Transient keeps it out of Mission Control / Exposé.
+	[self.window setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
+	                                   NSWindowCollectionBehaviorFullScreenAuxiliary |
+	                                   NSWindowCollectionBehaviorTransient];
 	[self.window setBackgroundColor:[NSColor clearColor]];
 	[self.window setAlphaValue:0.0];
     
@@ -154,6 +162,7 @@ static CGFloat const kBAPanelCloseDuration = 0.10;
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(significantTimeChange:) name:NSSystemTimeZoneDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(significantTimeChange:) name:NSSystemClockDidChangeNotification object:nil];
     [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self selector:@selector(significantTimeChange:) name:NSWorkspaceDidWakeNotification object:nil];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self selector:@selector(activeSpaceDidChange:) name:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
 
     // register Guidance with the notification center
     [[NSUserNotificationCenter defaultUserNotificationCenter] removeAllDeliveredNotifications];
@@ -813,29 +822,43 @@ static CGFloat const kBAPanelCloseDuration = 0.10;
 
 #pragma mark - Displaying Window
 
+- (BOOL)isPrayerTimesPanelShown
+{
+    // The panel only counts as open when it is actually on screen in the Space
+    // the user is looking at. Relying on alphaValue alone treated a panel left
+    // open on another Space as open, so the next click hid it instead of
+    // showing it.
+    return self.window.isVisible && self.window.isOnActiveSpace && self.window.alphaValue > 0.0;
+}
+
+
 - (void)togglePrayerTimes
 {
-	if(self.window.alphaValue == 0.0) {
-		[self showPrayerTimes];
-	} else {
+	if ([self isPrayerTimesPanelShown]) {
 		[self hidePrayerTimes];
+	} else {
+		[self showPrayerTimes];
 	}
 }
 
 
 - (void)hidePrayerTimes
 {
-    if (self.window.alphaValue < 1.0) {
+    if (!self.window.isVisible) {
         return;
     }
-    
+
+    NSUInteger generation = ++self.panelVisibilityGeneration;
+
 	[NSAnimationContext beginGrouping];
 	[[NSAnimationContext currentContext] setDuration:kBAPanelCloseDuration];
 	[[[self window] animator] setAlphaValue:0];
 	[NSAnimationContext endGrouping];
 	   
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (kBAPanelCloseDuration * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self.window orderOut:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kBAPanelCloseDuration * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (generation == self.panelVisibilityGeneration) {
+            [self.window orderOut:nil];
+        }
     });
 }
 
@@ -851,18 +874,34 @@ static CGFloat const kBAPanelCloseDuration = 0.10;
     
     [self.snapshotView setNeedsDisplay:YES];
 
-    [NSApp activateIgnoringOtherApps:NO];
-	[self.window makeKeyAndOrderFront:nil];
-    
+    // Invalidate any pending orderOut from a hide that is still animating.
+    self.panelVisibilityGeneration++;
+
+    [self.window setFrame:panelRect display:NO];
     [self.window setAlphaValue:1];
-    [self.window setFrame:panelRect display:YES];
+
+    // The click on our status item is an explicit request to show the panel,
+    // so activate unconditionally. Cooperative activation (ignoringOtherApps:NO)
+    // is refused when another app is frontmost on the current Space, which left
+    // the panel unable to become key and immediately dismissed it.
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+    [self.window orderFrontRegardless];
+    [self.window makeKeyWindow];
 }
 
 
 - (NSRect)panelRect
 {
-    NSRect screenRect = [[NSScreen mainScreen] frame];    
-    NSRect statusRect = [[self.statusItem valueForKey:@"window"] frame];
+    NSWindow *statusWindow = self.statusItem.button.window ?: [self.statusItem valueForKey:@"window"];
+    // Use the screen hosting the status item (the one that was clicked), not
+    // +mainScreen, which follows the key window and may be another display.
+    NSScreen *screen = statusWindow.screen ?: [NSScreen mainScreen];
+    NSRect screenRect = [screen frame];
+    NSRect statusRect = [statusWindow frame];
 	statusRect.origin.y = NSMinY(statusRect) - NSHeight(statusRect);
 
 	NSRect panelRect = [self.window frame];
@@ -977,6 +1016,13 @@ static CGFloat const kBAPanelCloseDuration = 0.10;
 
 - (void)applicationWillResignActive:(NSNotification *)notification
 {
+    [self hidePrayerTimes];
+}
+
+- (void)activeSpaceDidChange:(NSNotification *)notification
+{
+    // Close the panel when the user switches Spaces so its state always matches
+    // what is on screen, and the next status item click reopens it here.
     [self hidePrayerTimes];
 }
 
